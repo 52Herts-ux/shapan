@@ -1322,15 +1322,17 @@
   async function removeNode(id) {
     if (!topo) return;
     const node = nodeOf(id);
-    if (node && node.runtime && node.runtime.container) {
-      try { await api('/api/topologies/' + topo.id + '/nodes/' + id, { method: 'DELETE' }); }
-      catch (err) { /* 后端没有这个节点也照删本地 */ }
-    }
+    // 无条件通知后端删除：虚拟机节点没有 container，只删本地的话后端还留着，
+    // 下次拖新设备触发重新加载，删掉的节点就全冒回来了（批量删除有 saveTopology 兜底，
+    // 单个删除没有，所以只有单个删除会复活）
+    try { await api('/api/topologies/' + topo.id + '/nodes/' + id, { method: 'DELETE' }); }
+    catch (err) { /* 后端没有这个节点也照删本地 */ }
     logAction('删除设备 ' + ((node && (node.label || node.type)) || id));
     topo.nodes = topo.nodes.filter((n) => n.id !== id);
     topo.links = topo.links.filter((l) => l.source !== id && l.target !== id);
     if (selected && selected.id === id) selected = null;
     render();
+    saveTopology().catch(() => {});
   }
 
   // ---------- 节点属性面板 ----------
