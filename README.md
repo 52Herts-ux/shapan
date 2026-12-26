@@ -50,6 +50,8 @@
 ### 一键部署（首次）
 
 ```bash
+git clone https://github.com/52Herts-ux/shapan.git
+cd shapan
 ./deploy.sh
 ```
 
@@ -296,7 +298,7 @@ sandbox/
    ```
 3. 项目放 WSL2 自己的文件系统（**不要放 /mnt/c**）：
    ```bash
-   git clone <仓库> ~/sandbox && cd ~/sandbox
+   git clone https://github.com/52Herts-ux/shapan.git ~/sandbox && cd ~/sandbox
    ./deploy.sh
    ```
 4. Windows 浏览器打开 http://127.0.0.1:7160
