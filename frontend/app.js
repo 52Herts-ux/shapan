@@ -4650,7 +4650,12 @@
   }
 
   // 左栏里的 VMware 虚拟机：真正跑的是它自己的 .vmx（零转换），所以走 import 接口
-  async function importVmToCanvas(entry, x, y) {
+  let vmImportChain = Promise.resolve();
+  function importVmToCanvas(entry, x, y) {
+    vmImportChain = vmImportChain.then(() => importVmToCanvasNow(entry, x, y)).catch(() => {});
+    return vmImportChain;
+  }
+  async function importVmToCanvasNow(entry, x, y) {
     if (!topo) { showToast('拓扑还在加载，请稍等'); return; }
     const v = entry.vmMeta || {};
     showToast('正在挂入「' + entry.label + '」…', 4000);
@@ -4666,9 +4671,12 @@
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+      // 节点是后端新建的，本地 topo 里还没有：先重新加载拿到节点，
+      // 再把落点坐标写回去保存（之前直接在本地找，找不到，位置就丢了，
+      // 节点出现在后端默认位置，和松手位置对不上）
+      await loadTopology(topo.id);
       const node = (topo.nodes || []).find((n) => n.id === d.node_id);
       if (node) { node.x = Math.round(x); node.y = Math.round(y); markDirty(); await saveTopology(); }
-      await loadTopology(topo.id);
       render();
       showToast('已加入画布：' + d.label + '（右键启动）', 5000);
     } catch (e) {
