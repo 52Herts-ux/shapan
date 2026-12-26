@@ -2920,6 +2920,8 @@
             memory_mb: vm.memory_mb, cpus: vm.cpus, disk_gb: vm.disk_gb,
             group: sel ? sel.value : 'desktop',
           });
+          // 清掉可能残留的隐藏标记，否则加回来了左栏也看不到
+          settings.hiddenDevices = (settings.hiddenDevices || []).filter((x) => x !== 'vm:' + id);
           showToast('已加入左栏「' + (vm.name) + '」');
         }
         saveSettings();
@@ -4613,9 +4615,22 @@
               // 自定义容器设备：直接从 customDevices 移除
               const cid = it.id.slice(7);
               settings.customDevices = (settings.customDevices || []).filter((x) => x.id !== cid);
+              settings.hiddenDevices = (settings.hiddenDevices || []).filter((x) => x !== it.id);
               saveSettings();
               renderPalette();
               showToast('已移除「' + it.label + '」');
+              return;
+            }
+            if (it.id.indexOf('vm:') === 0) {
+              // 左栏虚拟机：从 vmPanel 真移除（只隐藏的话设置页还显示「已在左栏」，
+              // 重新加回来又被 hiddenDevices 挡住，永远看不到）
+              const vid = it.id.slice(3);
+              settings.vmPanel = (settings.vmPanel || []).filter((x) => x.id !== vid);
+              settings.hiddenDevices = (settings.hiddenDevices || []).filter((x) => x !== it.id);
+              saveSettings();
+              renderPalette();
+              renderVmScanList();
+              showToast('已从左栏移除「' + it.label + '」');
               return;
             }
             if (!settings.hiddenDevices.includes(it.id)) settings.hiddenDevices.push(it.id);
