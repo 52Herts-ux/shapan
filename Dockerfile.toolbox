@@ -1,0 +1,10 @@
+# 沙盘 M3 工具容器：抓包 + 链路通断
+# 构建：docker build -t shapan/toolbox:latest -f Dockerfile.toolbox .
+# 由 backend/linktools.py 自动以 --pid=host --net=host + caps 方式启动为 shapan-toolbox
+FROM alpine:3.20
+
+RUN apk add --no-cache \
+      iptables nftables tcpdump iproute2 bash util-linux curl socat \
+      novnc websockify python3
+
+CMD ["sleep", "infinity"]

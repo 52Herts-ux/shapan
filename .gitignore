@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# 运行时数据（拓扑/虚拟机/ISO/抓包/快照/模板，全部本地）
+data/*
+!data/.gitkeep
+
+# 备份与本地文件
+*.bak-*
+*.tar.gz
+.DS_Store
