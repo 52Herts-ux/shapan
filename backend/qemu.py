@@ -21,6 +21,9 @@ QEMU_IMG = shutil.which("qemu-img") or "qemu-img"
 DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "vms"
 VNC_PORT_BASE = 5910
 GRUB_DIR = Path(__file__).resolve().parent / "grub"
+# UEFI 固件（GPT 分区的 Windows 10/11、Server 2016+ 用 OVMF 启动）
+OVMF_CODE = "/usr/share/OVMF/x64/OVMF_CODE.4m.fd"
+OVMF_VARS = "/usr/share/OVMF/x64/OVMF_VARS.4m.fd"
 
 
 class QemuError(RuntimeError):
@@ -97,6 +100,8 @@ def start(topology_id: str, node_id: str, cfg: dict) -> dict:
     ext_disk = (cfg.get("disk_file") or "").strip()
     vmx_src = (cfg.get("vmx_source") or "").strip()
     boot_grub = False
+    uefi = False
+    extra_disks: list[Path] = []
     grub_img_name = "grub-full.img"   # 默认 NTLDR（XP/2003）；Vista+ 换 grub-bootmgr.img
     controller_from_vmx: str | None = None
     if ext_disk:
@@ -105,29 +110,64 @@ def start(topology_id: str, node_id: str, cfg: dict) -> dict:
             raise QemuError(f"磁盘文件不存在：{disk}")
         disk_fmt = (cfg.get("disk_format") or "auto").strip() or "auto"
     elif vmx_src:
-        # VMware .vmx 导入的 Windows：解析出 vmdk → 转 overlay（backing 指回 vmdk，
-        # 本地只留注入差异几 MB）+ 注入 IDE 驱动，用 QEMU 的 IDE 控制器 + grub 链加载
-        # 引导。原盘 vmdk 全程只读，写操作都落在本地 overlay 上。
+        # VMware .vmx 导入的 Windows：
+        #   - 老系统（MBR + BIOS，Win7/Win2003 等）：convert → 注入 IDE 驱动 → grub 链加载
+        #   - 新系统（GPT + UEFI，Win10/11、Server 2016+）：overlay 零拷贝 + OVMF 直接启动
+        # 原盘 vmdk 全程只读，写操作都落在本地 overlay 上。
         from . import vmware_inject
 
         vmx_path = Path(vmx_src).expanduser()
         if not vmx_path.exists():
             raise QemuError(f"vmx 不存在：{vmx_path}")
-        vmdk, _ctrl = vmware_inject.parse_vmx(vmx_path)
-        if not vmdk.exists():
+        vmdks, _ctrl, firmware = vmware_inject.parse_vmx(vmx_path)
+        vmdk = vmdks[0] if vmdks else None
+        extra_vmdks = vmdks[1:]           # 附加数据盘（E 盘等），也要挂上
+        if not vmdk or not vmdk.exists():
             raise QemuError(f"vmdk 磁盘不存在（移动硬盘没插？）：{vmdk}")
+        for ev in extra_vmdks:
+            if not ev.exists():
+                raise QemuError(f"附加磁盘不存在（移动硬盘没插？）：{ev}")
         disk = _dir(topology_id) / f"{node_id}.qcow2"
+        # 附加数据盘也做 overlay（backing 指回原 vmdk，零拷贝），全挂上才不丢盘
+        extra_disks: list[Path] = []
+        for i, ev in enumerate(extra_vmdks):
+            eo = _dir(topology_id) / f"{node_id}-d{i + 1}.qcow2"
+            if not eo.exists():
+                p = subprocess.run(
+                    [QEMU_IMG, "create", "-f", "qcow2", "-F", "vmdk",
+                     "-b", str(ev), str(eo)],
+                    capture_output=True, text=True, timeout=120,
+                )
+                if p.returncode != 0:
+                    raise QemuError("创建附加盘 overlay 失败：" + (p.stderr or p.stdout).strip()[:200])
+            extra_disks.append(eo)
         boot_file = _dir(topology_id) / f"{node_id}.boot"
-        if not disk.exists():
-            # 首次启动：convert vmdk → raw 注入 → 转 overlay（只留 system hive 差异）
-            bootloader = vmware_inject.prepare_overlay(vmdk, disk)
-            boot_file.write_text(bootloader)
-        # 引导器类型：首次启动时缓存到 .boot 文件（overlay 的 backing 根目录 pytsk3 读不到）
-        if boot_file.exists() and boot_file.read_text().strip() == "bootmgr":
-            grub_img_name = "grub-bootmgr.img"
-        disk_fmt = "qcow2"
-        controller_from_vmx = "ide"   # 注入后统一走 IDE 控制器
-        boot_grub = True               # grub 链加载 NTLDR/BOOTMGR（绕开磁盘几何问题）
+        uefi = firmware == "efi"
+        if uefi:
+            # UEFI/GPT：不做 convert/IDE 注入（SATA/NVMe 驱动系统自带），直接建 overlay
+            # （backing 指回 vmdk，本地只留写入差异），用 OVMF 固件 + 匹配原控制器启动。
+            if not disk.exists():
+                p = subprocess.run(
+                    [QEMU_IMG, "create", "-f", "qcow2", "-F", "vmdk",
+                     "-b", str(vmdk), str(disk)],
+                    capture_output=True, text=True, timeout=120,
+                )
+                if p.returncode != 0:
+                    raise QemuError("创建 overlay 失败：" + (p.stderr or p.stdout).strip()[:200])
+            disk_fmt = "qcow2"
+            controller_from_vmx = _ctrl if _ctrl in ("sata", "nvme", "lsi", "megasas") else "sata"
+            boot_grub = False
+        else:
+            if not disk.exists():
+                # 首次启动：convert vmdk → raw 注入 → 转 overlay（只留 system hive 差异）
+                bootloader = vmware_inject.prepare_overlay(vmdk, disk)
+                boot_file.write_text(bootloader)
+            # 引导器类型：首次启动时缓存到 .boot 文件（overlay 的 backing 根目录 pytsk3 读不到）
+            if boot_file.exists() and boot_file.read_text().strip() == "bootmgr":
+                grub_img_name = "grub-bootmgr.img"
+            disk_fmt = "qcow2"
+            controller_from_vmx = "ide"   # 注入后统一走 IDE 控制器
+            boot_grub = True               # grub 链加载 NTLDR/BOOTMGR（绕开磁盘几何问题）
     else:
         disk = disk_path(topology_id, node_id)
         _ensure_disk(disk, int(cfg.get("disk_gb") or 20))
@@ -139,13 +179,12 @@ def start(topology_id: str, node_id: str, cfg: dict) -> dict:
     cpus = int(cfg.get("cpus") or cfg.get("cpu") or 2)   # 前端属性面板写的是 cpu，两个都认
     iso = (cfg.get("iso") or "").strip()
 
-    # 芯片组：默认 i440fx(pc)。q35 没有 IDE，而且从 VMware/VirtualBox 迁过来的磁盘
-    # 常常只认 pc 的引导路径（q35 下会 "not a bootable disk"），所以默认最兼容的那个。
-    machine = "pc" if boot_grub else (cfg.get("machine") or "pc").strip()
-    # CPU 型号：默认 host（KVM 直通，性能好）；老系统（Win2003 等）的 NTLDR 会被
-    # host 的现代特性（XSAVE 等）卡死引导，节点 config 可配 cpu_model=qemu64 兜底。
-    # grub 链加载的老 Windows 默认 qemu64，避免 NTLDR 卡死。
-    cpu_model = (cfg.get("cpu_model") or ("qemu64" if boot_grub else ("host" if Path("/dev/kvm").exists() else "max"))).strip()
+    # 芯片组：UEFI(GPT) 用 q35（原生 SATA/NVMe + pflash 支持）；老 Windows 用 pc（i440fx）
+    machine = "q35" if uefi else ("pc" if boot_grub else (cfg.get("machine") or "pc").strip())
+    # CPU：UEFI 新系统用 host（KVM 直通，性能好）；grub 链加载的老 Windows 默认 qemu64，
+    # 避免 NTLDR 被 host 的现代特性（XSAVE 等）卡死引导。
+    cpu_model = (cfg.get("cpu_model")
+                 or ("host" if uefi else ("qemu64" if boot_grub else ("host" if Path("/dev/kvm").exists() else "max")))).strip()
     args = [
         QEMU_BIN,
         "-name", f"shapan-{node_id[:8]}",
@@ -154,6 +193,17 @@ def start(topology_id: str, node_id: str, cfg: dict) -> dict:
         "-m", str(mem),
         "-smp", str(cpus),
     ]
+    if uefi:
+        # OVMF 固件：CODE 只读 + VARS 每节点一份可写副本（存 UEFI 启动项 / NVRAM）
+        if not Path(OVMF_CODE).exists():
+            raise QemuError(f"缺 OVMF 固件：{OVMF_CODE}（装 edk2-ovmf 或 ovmf 包）")
+        vars_file = _dir(topology_id) / f"{node_id}-VARS.fd"
+        if not vars_file.exists():
+            shutil.copy(OVMF_VARS, vars_file)
+        args += [
+            "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+            "-drive", f"if=pflash,format=raw,file={vars_file}",
+        ]
 
     # 磁盘控制器：从 VMware 迁过来的 Windows 认的是 LSI Logic SCSI，直接换 SATA 会 0x7B 蓝屏，
     # 所以 controller 可配（sata 默认 / lsi / ide）。
@@ -195,6 +245,14 @@ def start(topology_id: str, node_id: str, cfg: dict) -> dict:
         args += ["-device", "ich9-ahci,id=sata",
                  "-drive", drive_opt,
                  "-device", "ide-hd,drive=disk0,bus=sata.2"]
+
+    # 附加数据盘（E 盘等）：统一挂独立的 SATA 控制器，Windows 自带 AHCI 驱动，
+    # 盘符由 Windows 按注册表持久分配（数据不丢，原盘符通常不变）
+    if extra_disks:
+        args += ["-device", "ich9-ahci,id=sata-extra"]
+        for idx, eo in enumerate(extra_disks):
+            args += ["-drive", f"file={eo},format=qcow2,if=none,id=edisk{idx},cache=writeback",
+                     "-device", f"ide-hd,drive=edisk{idx},bus=sata-extra.{idx}"]
 
     # link 模式导入的外部磁盘：默认加 -snapshot，写操作走临时覆盖层，
     # 不会污染 VMware/VirtualBox 原来的磁盘（关掉就丢改动，要持久就用 convert 模式）

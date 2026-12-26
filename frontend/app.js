@@ -1122,11 +1122,8 @@
     }
     const engBtn = menu.querySelector('[data-act="engine"]');
     if (engBtn) {
-      const isVm = ctxDev.runtime === 'vm';
-      engBtn.style.display = isVm ? '' : 'none';
-      const eng = ((node.runtime || {}).engine) || 'qemu';
-      engBtn.textContent = `⚙ 切换引擎（当前 ${eng.toUpperCase()}）`;
-      engBtn.disabled = (node.runtime || {}).status === 'running';
+      // 已统一走 QEMU 引擎，不再提供 VMware ⇄ QEMU 切换
+      engBtn.style.display = 'none';
     }
     // 策略配置只在网络/安全设备上出现，服务器、桌面、靶场、蜜罐这些不该有
     const POLICY_TYPES = new Set(['router', 'switch', 'firewall', 'security', 'suricata', 'ips', 'ids', 'waf']);
@@ -4662,7 +4659,7 @@
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           path: entry.vmx, topology_id: topo.id,
-          name: entry.label, mode: 'link', engine: 'vmware',
+          name: entry.label, mode: 'link', engine: 'auto',
           memory_mb: v.memory_mb || 2048, cpus: v.cpus || 2,
           icon: (settings.itemIcons || {})[entry.id] || entry.iconKey || vmIconFor(v.guest),
         }),
@@ -4673,7 +4670,7 @@
       if (node) { node.x = Math.round(x); node.y = Math.round(y); markDirty(); await saveTopology(); }
       await loadTopology(topo.id);
       render();
-      showToast('已加入画布：' + d.label + '（右键启动，跑的是 VMware）', 5000);
+      showToast('已加入画布：' + d.label + '（右键启动）', 5000);
     } catch (e) {
       showToast('挂入失败：' + e.message, 6000);
     }

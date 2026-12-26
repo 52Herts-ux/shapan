@@ -165,10 +165,13 @@ def detect_bootloader(raw_path: Path) -> str:
     return "ntldr"
 
 
-def parse_vmx(vmx_path: Path) -> tuple[Path, str]:
-    """解析 vmx，返回 (主磁盘 vmdk 路径, 控制器类型)。
+def parse_vmx(vmx_path: Path) -> tuple[list[Path], str, str]:
+    """解析 vmx，返回 (磁盘 vmdk 路径列表[系统盘在前], 控制器类型, firmware)。
 
-    控制器类型归一化为 lsilogic / lsisas1068 / buslogic / ide / nvme。
+    一个虚拟机可能有多块磁盘（系统盘 + 数据盘，如 C: 和 E:），要全部挂载，
+    否则 Windows 里会丢盘（用户桌面上指向 E 盘的路径就不可用了）。
+    控制器类型归一化为 lsilogic / lsisas1068 / buslogic / ide / nvme / sata。
+    firmware 返回 'efi' 或 'bios'（决定 QEMU 用 OVMF 还是 MBR+grub 启动）。
     中文 Windows 的 vmx 常是 GBK，先按 UTF-8 解，失败再 GBK。
     """
     raw_bytes = Path(vmx_path).read_bytes()
@@ -177,36 +180,47 @@ def parse_vmx(vmx_path: Path) -> tuple[Path, str]:
     except UnicodeDecodeError:
         text = raw_bytes.decode("gbk", errors="replace")
 
-    disk_file: Path | None = None
-    controller = "ide"
+    disks: list[Path] = []
+    disk_ctrl = "ide"          # 系统盘所在的控制器前缀（从 filename 条目推断）
+    controller = "ide"         # virtualDev 条目里的控制器类型（scsi 用来细分 lsi/sas）
+    firmware = "bios"
     for line in text.splitlines():
         if "=" not in line:
             continue
         k, _, v = line.partition("=")
         k = k.strip().lower()
         v = v.strip().strip('"')
+        if k == "firmware":
+            firmware = v.lower()
         if k.endswith(".virtualdev"):
             # 只认磁盘控制器条目（scsi0.virtualDev / sata0.virtualDev / nvme0... ），
             # ethernet0/pciBridge 的 virtualDev 是网卡/桥，不能覆盖控制器
             if re.match(r"^(scsi|sata|nvme|ide)\d+$", k[:-len(".virtualdev")]):
                 controller = v.lower()
-        if disk_file is None and re.match(r"^(scsi|sata|nvme|ide)\d+:\d+\.filename$", k):
-            if v and v != "-1":
-                disk_file = Path(vmx_path).parent / v
+        m = re.match(r"^(scsi|sata|nvme|ide)\d+:\d+\.filename$", k)
+        if m and v and v != "-1":
+            p = Path(vmx_path).parent / v
+            if p not in disks:
+                disks.append(p)
+            if len(disks) == 1:
+                disk_ctrl = m.group(1)   # 系统盘（第一个）的控制器：nvme / sata / scsi / ide
 
-    if disk_file is None:
+    if not disks:
         raise InjectError(f"vmx 里没找到磁盘文件：{vmx_path}")
 
-    ctrl = "ide"
-    if "lsisas" in controller:
-        ctrl = "lsisas1068"
-    elif "lsilogic" in controller:
-        ctrl = "lsilogic"
-    elif "buslogic" in controller:
-        ctrl = "buslogic"
-    elif "nvme" in controller:
-        ctrl = "nvme"
-    return disk_file, ctrl
+    # 控制器类型：以系统盘实际挂的控制器（disk_ctrl）为准；
+    # scsi 再按 virtualDev 细分 lsilogic/lsisas1068/buslogic
+    ctrl = disk_ctrl
+    if disk_ctrl == "scsi":
+        if "lsisas" in controller:
+            ctrl = "lsisas1068"
+        elif "lsilogic" in controller:
+            ctrl = "lsilogic"
+        elif "buslogic" in controller:
+            ctrl = "buslogic"
+        else:
+            ctrl = "lsilogic"
+    return disks, ctrl, firmware
 
 
 def _system_hive_runs(raw_path: Path):

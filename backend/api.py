@@ -2153,110 +2153,7 @@ def attack_install_status(topology_id: str, node_id: str) -> dict:
     return attack.install_status(driver.container_name(topo.id, node.id))
 
 
-# ---------------- 切换虚拟机引擎（QEMU ⇄ VMware） ----------------
-# QEMU 什么格式都能读（qcow2 / vmdk / vdi / raw），VMware 只认 vmdk/vhd/raw。
-# 所以：VMware → QEMU 直接改引擎；QEMU → VMware 要把 qcow2 转成 vmdk。
-
-_engine_tasks: dict[str, dict] = {}
-
-
-class SwitchEngineIn(BaseModel):
-    engine: str                    # vmware | qemu
-    keep_old: bool = True          # 转换后是否保留旧磁盘
-
-
-def _convert_to_vmdk(topo_id: str, node_id: str, src: Path, keep_old: bool) -> None:
-    task = _engine_tasks[node_id]
-    dst = src.with_suffix(".vmdk")
-    tmp = dst.with_suffix(".vmdk.part")
-    task.update({"status": "converting", "last": f"转换 {src.name} → {dst.name}", "percent": 0})
-    try:
-        p = subprocess.Popen(
-            ["qemu-img", "convert", "-p", "-O", "vmdk", "-o", "subformat=monolithicSparse",
-             str(src), str(tmp)],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-        )
-    except OSError as e:
-        task.update({"status": "error", "last": f"启动 qemu-img 失败：{e}"})
-        return
-    assert p.stdout is not None
-    buf = ""
-    while True:
-        chunk = p.stdout.read(2048)
-        if not chunk:
-            break
-        buf += chunk
-        while "\r" in buf or "\n" in buf:
-            for sep in ("\r", "\n"):
-                if sep in buf:
-                    line, _, buf = buf.partition(sep)
-                    s = line.strip()
-                    if not s:
-                        continue
-                    task["last"] = s[:120]
-                    m = re.search(r"(\d+(?:\.\d+)?)%", s)
-                    if m:
-                        task["percent"] = float(m.group(1))
-                    break
-            else:
-                break
-    rc = p.wait()
-    if rc != 0 or not tmp.exists():
-        tmp.unlink(missing_ok=True)
-        task.update({"status": "error", "last": "qemu-img convert 失败"})
-        return
-    tmp.replace(dst)
-
-    with _topo_write_lock:
-        topo = _store().get(topo_id)
-        if topo:
-            node = next((n for n in topo.nodes if n.id == node_id), None)
-            if node:
-                node.runtime = {**node.runtime, "engine": "vmware", "disk_file": str(dst),
-                                "disk_format": "vmdk", "vmx_source": ""}
-                _store().save(topo)
-    if not keep_old:
-        src.unlink(missing_ok=True)
-    task.update({"status": "done", "percent": 100, "last": f"已切换到 VMware：{dst.name}"})
-
-
-@router.post("/topologies/{topology_id}/nodes/{node_id}/switch-engine")
-def switch_engine(topology_id: str, node_id: str, payload: SwitchEngineIn) -> dict:
-    target = payload.engine.strip().lower()
-    if target not in ("vmware", "qemu"):
-        raise HTTPException(status_code=400, detail="engine 只能是 vmware 或 qemu")
-    with _topo_write_lock:
-        topo = _get_or_404(topology_id)
-        node = _find_node(topo, node_id)
-        rt = node.runtime or {}
-        if rt.get("status") == "running":
-            raise HTTPException(status_code=409, detail="先把虚拟机停下来再切引擎")
-        cur_fmt = str(rt.get("disk_format") or "").lower()
-        disk = str(rt.get("disk_file") or "")
-        if target == "vmware" and cur_fmt not in ("vmdk", "vpc", "raw", "vmx", ""):
-            if not disk:
-                raise HTTPException(status_code=400, detail="节点没有磁盘文件，没法转换")
-            src = Path(disk)
-            if not src.exists():
-                raise HTTPException(status_code=404, detail=f"磁盘文件不存在：{src}")
-            if _engine_tasks.get(node_id, {}).get("status") == "converting":
-                return dict(_engine_tasks[node_id])
-            _engine_tasks[node_id] = {"status": "converting", "percent": 0, "last": "排队中"}
-            threading.Thread(target=_convert_to_vmdk,
-                             args=(topo.id, node.id, src, payload.keep_old), daemon=True).start()
-            return dict(_engine_tasks[node_id])
-        # 不需要转换：直接改引擎（VMware→QEMU 时 vmdk 也能被 QEMU 读）
-        node.runtime = {**rt, "engine": target}
-        _store().save(topo)
-        return {"status": "ready", "engine": target, "disk_format": cur_fmt}
-
-
-@router.get("/topologies/{topology_id}/nodes/{node_id}/switch-engine")
-def switch_engine_status(topology_id: str, node_id: str) -> dict:
-    topo = _get_or_404(topology_id)
-    node = _find_node(topo, node_id)
-    task = _engine_tasks.get(node.id)
-    return dict(task) if task else {"status": "idle", "engine": (node.runtime or {}).get("engine") or ""}
+# ---------------- 虚拟机引擎已统一为 QEMU（VMware 引擎已移除） ----------------
 
 
 # ---------------- 镜像仓库（参考同类产品 /api/image-repo） ----------------
@@ -2675,15 +2572,12 @@ def _vm_import_locked(payload: ImportVMIn) -> dict:
         src = disk
     engine = payload.engine if payload.engine in ("vmware", "qemu") else ""
     if not engine:
-        if is_vmx:
-            engine = "vmware"
-        else:
-            try:
-                engine = "vmware" if vmware.available()[0] else "qemu"
-            except Exception:  # noqa: BLE001
-                engine = "qemu"
+        # 统一走 QEMU：VMware 的 vmx/vmdk、VirtualBox 的 vdi 全都 overlay 零拷贝转换，
+        # 不再依赖 vmrun / VMware Workstation。
+        engine = "qemu"
     if is_vmx:
-        engine = "vmware"
+        # .vmx 解析出 vmdk 后同样走 QEMU（prepare_overlay 注入 IDE 驱动 + grub 引导）
+        engine = "qemu"
 
     if is_vmx:
         info = {"format": "vmx", "virtual-size": 0, "actual-size": src.stat().st_size}
