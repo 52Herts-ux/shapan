@@ -746,21 +746,44 @@ def _refresh_vm_dhcp_routes(topo: Topology, skip_ids: set[str] | None = None) ->
 
     不重算的话，路由器下游多了网段后虚拟机的路由表还是旧的。skip_ids 是刚重启过
     的 VM（重启时已经用新连线重新起过 dnsmasq，不用再来一遍）。
+
+    路由清单真变了的时候，虚拟机里得重新拿一遍 DHCP 才能更新路由表：
+    配了 ssh 账号就直接让它续租；没账号（通用情况）只能重启虚拟机，开机重新 DHCP。
     """
     from . import linknet
     skip_ids = skip_ids or set()
+    dirty = False
     for n in topo.nodes:
         if n.id in skip_ids or not _is_qemu_vm(n):
             continue
         if (n.runtime or {}).get("status") != "running":
             continue
+        routes = [[c, g] for c, g in linknet.simple_host_routes(topo, n.id)]
+        prev = (n.runtime or {}).get("vm_routes")
         try:
             linknet.remove_vm_dhcp(topo, n)
             linknet.ensure_vm_dhcp(topo, n, linknet.vm_nics(topo, n),
-                                    linknet.simple_host_routes(topo, n.id))
+                                    [(c, g) for c, g in routes])
         except Exception:      # noqa: BLE001
             continue
-        _renew_vm_dhcp_client(n)
+        if prev == routes:
+            continue           # 路由没变：dnsmasq 新配置等它自然续租就行，不用动虚拟机
+        if (n.config or {}).get("ssh_user"):
+            n.runtime = {**n.runtime, "vm_routes": routes}
+            dirty = True
+            _renew_vm_dhcp_client(n)
+        else:
+            # 没 ssh 账号：重启虚拟机，开机重新 DHCP 才能拿到新 option 121
+            try:
+                stop_node(topo.id, n.id)
+                start_node(topo.id, n.id)
+            except Exception:      # noqa: BLE001
+                pass
+    if dirty:
+        try:
+            _store().save(topo)
+        except Exception:      # noqa: BLE001
+            pass
 
 
 def _vm_nodes_with_changed_links(topo: Topology, prev: dict) -> list[str]:
@@ -1102,6 +1125,8 @@ def start_node(topology_id: str, node_id: str, pull: bool = True) -> dict:
         # 给 QEMU 虚拟机接沙盘二层网络：管理口 + 业务口各一块网卡（qemu-bridge-helper
         # 接 docker bridge），再为每块网卡起 dnsmasq DHCP，Windows 开机自动拿同网段 IP。
         # 接网失败不阻断启动（退回 user NAT 兜底，至少能出外网）。
+        _nics: list = []
+        _routes: list = []
         try:
             from . import linknet
             _nics = linknet.vm_nics(topo, node)
@@ -1127,7 +1152,9 @@ def start_node(topology_id: str, node_id: str, pull: bool = True) -> dict:
         node.runtime = {**node.runtime,
                         "status": "running", "vnc_addr": st.get("vnc_addr", ""),
                         "vnc_port": st.get("vnc_port"), "pid": st.get("pid"),
-                        "container": "", "ip": _vm_ip, "interfaces": _vm_ifaces, "error": ""}
+                        "container": "", "ip": _vm_ip, "interfaces": _vm_ifaces, "error": "",
+                        # 记下这次启动下发过的跨线路由（连线变了拿它对比，判断要不要刷新虚拟机）
+                        "vm_routes": [[c, g] for c, g in _routes]}
         _store().save(topo)
         return {"node_id": node.id, "label": node.label, **node.runtime}
     # 网络设备（路由器 / 防火墙 / 安全设备）不是普通容器：要双网卡 + 开转发 + 下发 ACL
