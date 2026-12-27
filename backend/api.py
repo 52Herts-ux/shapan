@@ -134,8 +134,12 @@ def update_topology(topology_id: str, body: TopologyUpdate) -> Topology:
             _store().save(saved)      # 新接口记录 / 新 IP / 自动路由落盘
             # 连线有变的 QEMU 虚拟机：网卡是启动时建的 → 重启它按新连线重建（在保存之后做，
             # 否则 start_node 读到旧连线 / 被后面的 save 覆盖掉运行时）
-            for _nid in _vm_nodes_with_changed_links(saved, prev):
+            _restarted = set(_vm_nodes_with_changed_links(saved, prev))
+            for _nid in _restarted:
                 _refresh_vm_after_link_change(saved.id, _nid)
+            if {l.id for l in saved.links} != set(prev):
+                # 连线变了 → 其它运行中的虚拟机也要重算 DHCP 跨线路由并续租
+                _refresh_vm_dhcp_routes(saved, skip_ids=_restarted)
         except Exception:                     # noqa: BLE001 - 网络动作失败不该拖挂保存
             pass
     return saved
@@ -243,10 +247,14 @@ def add_link(topology_id: str, body: LinkBase) -> Link:
     _apply_simple_routes(topo)
     _store().save(topo)                # 两端接口记录/路由变了，落盘（画布要读）
     # QEMU 虚拟机：新线要给它加网卡（启动时按连线建的）→ 重启它
+    restarted: set[str] = set()
     for nid in (link.source, link.target):
         n = _find_node(topo, nid)
         if _is_qemu_vm(n):
             _refresh_vm_after_link_change(topo.id, nid)
+            restarted.add(nid)
+    # 其它运行中的虚拟机：跨线路由（DHCP option 121）变了 → 重起 dnsmasq + 让它续租
+    _refresh_vm_dhcp_routes(topo, skip_ids=restarted)
     return link
 
 
@@ -266,10 +274,14 @@ def delete_link(topology_id: str, link_id: str) -> dict:
         _apply_simple_routes(topo)
         _store().save(topo)      # 接口记录被清掉了，落一次盘
         # QEMU 虚拟机的网卡是启动时按连线建的 → 连线变了要重启它重建网卡
+        restarted: set[str] = set()
         for nid in (old.source, old.target):
             n = next((x for x in topo.nodes if x.id == nid), None)
             if n is not None and _is_qemu_vm(n):
                 _refresh_vm_after_link_change(topo.id, nid)
+                restarted.add(nid)
+        # 其它运行中的虚拟机：跨线路由变了 → 重起 dnsmasq + 续租
+        _refresh_vm_dhcp_routes(topo, skip_ids=restarted)
     return {"deleted": link_id}
 
 
@@ -344,9 +356,12 @@ def set_link_state(topology_id: str, link_id: str, body: LinkStateReq) -> dict:
     _store().save(topo)
     _apply_simple_routes(topo)      # 断线/恢复后普通模式路由重算
     # QEMU 虚拟机：连线状态变了 → 重启它重建网卡（down 时 vm_nics 会跳过这条线）
+    restarted: set[str] = set()
     for side in (a, b):
         if _is_qemu_vm(side):
             _refresh_vm_after_link_change(topo.id, side.id)
+            restarted.add(side.id)
+    _refresh_vm_dhcp_routes(topo, skip_ids=restarted)
     return {"link": link.id, "state": link.state, "changed": True, "rules": rules}
 
 
@@ -682,6 +697,67 @@ def _refresh_vm_after_link_change(topo_id: str, node_id: str) -> None:
         start_node(topo_id, node_id)
     except Exception:      # noqa: BLE001 - 重启失败不该拖挂保存连线
         pass
+
+
+def _vm_is_windows(node) -> bool:
+    """粗略判断虚拟机是不是 Windows（决定 DHCP 续租用什么命令）。"""
+    label = (node.label or "").lower()
+    return bool(node.type.startswith("win") or "win" in label)
+
+
+def _renew_vm_dhcp_client(node) -> None:
+    """让运行中的虚拟机马上去续租 DHCP，拿到新下发的跨线路由。
+
+    虚拟机的跨线路由靠 DHCP option 121 下发（启动时算一次）。路由器新接了一个
+    网段（比如又连了 dvwa）时，Windows 不续租就只能等租约到期（1 小时）才有
+    去新网段的路由 → 表现为「win10 ping 不通 dvwa」。有 ssh 账号就直接续租一次。
+    """
+    cfg = node.config or {}
+    rt = node.runtime or {}
+    user = str(cfg.get("ssh_user") or "")
+    ip = str(rt.get("ip") or "")
+    if not user or not ip or ip == "127.0.0.1":
+        return
+    pw = str(cfg.get("ssh_pass") or "")
+    remote_cmd = "ipconfig /renew" if _vm_is_windows(node) else "dhclient -r; dhclient"
+    args = ["sshpass", "-p", pw, "ssh",
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ConnectTimeout=5", "-o", "PubkeyAuthentication=no",
+            "-p", str(cfg.get("ssh_port") or 22), f"{user}@{ip}", remote_cmd]
+    # 续租要等 DHCP 往返（Windows 上 ipconfig /renew 可能要十几秒），
+    # 放后台线程跑，别把改连线的 HTTP 请求卡住
+    threading.Thread(
+        target=lambda: _run_quiet(args, 25), daemon=True,
+    ).start()
+
+
+def _run_quiet(args: list[str], timeout: int) -> None:
+    try:
+        subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _refresh_vm_dhcp_routes(topo: Topology, skip_ids: set[str] | None = None) -> None:
+    """连线变了：给所有运行中的 QEMU 虚拟机重算 DHCP 里的跨线路由（option 121）。
+
+    不重算的话，路由器下游多了网段后虚拟机的路由表还是旧的。skip_ids 是刚重启过
+    的 VM（重启时已经用新连线重新起过 dnsmasq，不用再来一遍）。
+    """
+    from . import linknet
+    skip_ids = skip_ids or set()
+    for n in topo.nodes:
+        if n.id in skip_ids or not _is_qemu_vm(n):
+            continue
+        if (n.runtime or {}).get("status") != "running":
+            continue
+        try:
+            linknet.remove_vm_dhcp(topo, n)
+            linknet.ensure_vm_dhcp(topo, n, linknet.vm_nics(topo, n),
+                                    linknet.simple_host_routes(topo, n.id))
+        except Exception:      # noqa: BLE001
+            continue
+        _renew_vm_dhcp_client(n)
 
 
 def _vm_nodes_with_changed_links(topo: Topology, prev: dict) -> list[str]:

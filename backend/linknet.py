@@ -602,12 +602,17 @@ def ensure_vm_dhcp(topo, node, nics: list[dict], routes: list[tuple[str, str]] |
         if idx == 0:
             # 管理口：配默认网关（出外网）
             args.append(f"--dhcp-option=3,{nic['gw']}")
-        else:
+        elif routes:
             # 业务口：不配默认网关（否则两块网卡两个默认路由，Windows 可能选错，
             # 导致跨线 ping 走管理口回不去）。只配 classless static route（RFC 3442），
-            # 让 Windows 把「去其它连线网段」的流量走路由器
+            # 让 Windows 把「去其它连线网段」的流量走路由器。
+            # 注意：多条路由必须塞进**同一个** option 121 —— 分成多个 --dhcp-option=121
+            # 时 dnsmasq 会报 "Ignoring duplicate dhcp-option 121" 只保留一条，
+            # Windows 就只拿到最后一个网段的路由（表现为 ping 得通新网段、老网段却不通了）
+            flat: list[str] = []
             for cidr, gw in routes:
-                args.append(f"--dhcp-option=121,{cidr},{gw}")
+                flat += [cidr, gw]
+            args.append("--dhcp-option=121," + ",".join(flat))
         with open(pidfile.with_suffix(".log"), "ab") as logf:
             p = subprocess.Popen(args, stdout=logf, stderr=logf)
         pidfile.write_text(str(p.pid))
