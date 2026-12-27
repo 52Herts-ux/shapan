@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 from .driver import DOCKER_BIN, DriverError, safe_name
 
@@ -317,7 +319,13 @@ def remove_link_network(topo, link) -> None:
         ifaces = list(rt.get("interfaces") or [])
         rt["interfaces"] = [i for i in ifaces if i.get("link") != link.id]
         n.runtime = rt
-    # 拔干净后把 bridge 删掉（网络里没容器才能删成功）
+    # 虚拟机的网卡是 tap 直接挂在 bridge 上（不是容器 veth），不摘掉的话
+    # network rm 删不掉、虚拟机还能继续通 —— 删线后长跑的 ping -t 还通就是这原因
+    try:
+        _detach_bridge_slaves(_bridge_linux_name(plan.net_name))
+    except Exception:      # noqa: BLE001
+        pass
+    # 拔干净后把 bridge 删掉（网络里没容器、没 tap 才能删成功）
     try:
         _run(["network", "rm", plan.net_name], timeout=30)
     except Exception:      # noqa: BLE001
@@ -469,6 +477,207 @@ def cleanup_topology_networks(topo) -> None:
             _run(["network", "rm", net.strip()], timeout=30)
     except Exception:      # noqa: BLE001
         pass
+
+
+# ---------------- QEMU 虚拟机接二层网络（qemu-bridge-helper 接 docker bridge） ----------------
+# 容器接网走 docker network connect；QEMU 虚拟机是宿主机进程，没有容器可 connect。
+# 用 qemu-bridge-helper（setuid root）：QEMU -netdev bridge,br=<br-hash> 让 helper 自动
+# 建 TAP 并挂进 docker bridge 底层的 Linux bridge（br-<12位网络ID>），虚拟机网卡就进了
+# 和容器同一个二层域。QEMU 本身仍普通用户运行，不引入 sudo/root 进程的停止权限问题。
+
+QEMU_BRIDGE_HELPER = "/usr/lib/qemu/qemu-bridge-helper"
+
+
+def _bridge_linux_name(net_name: str) -> str:
+    """docker bridge 网络的底层 Linux bridge 名（br-<12位网络ID>）。"""
+    p = _run(["network", "inspect", net_name, "--format", "{{.Id}}"], timeout=15)
+    net_id = (p.stdout or "").strip()
+    if not net_id:
+        raise DriverError(f"拿不到 docker 网络底层 ID：{net_name}")
+    return f"br-{net_id[:12]}"
+
+
+def _detach_bridge_slaves(bridge: str) -> None:
+    """把 bridge 上残留的接口（QEMU 的 tap）从 bridge 上摘下来并关掉。
+
+    容器 veth 走 docker network disconnect 已经拔掉了，剩下的 slave 就是虚拟机的 tap。
+    不摘的话：① docker network rm 删不掉 bridge（残留 slave）→ 网络成孤儿；
+    ② 虚拟机那块网卡还在桥里，删了线长跑的 ping -t 照样通。
+    """
+    from . import linktools
+    script = (
+        "for d in $(ip -o link show master " + bridge + " 2>/dev/null "
+        "| awk -F': ' '{print $2}'); do "
+        "n=${d%%@*}; ip link set dev $n nomaster 2>/dev/null; "
+        "ip link set dev $n down 2>/dev/null; done; true"
+    )
+    try:
+        linktools._tb(["sh", "-c", script], timeout=25, check=False)
+    except Exception:      # noqa: BLE001 - 工具容器不可用不该让删线失败
+        pass
+
+
+def vm_mac(node_id: str, idx: int) -> str:
+    """虚拟机第 idx 块网卡的确定性 MAC（52:54:00:xx:xx:xx），dnsmasq 静态绑定用。"""
+    h = hashlib.md5(f"{node_id}:{idx}".encode()).hexdigest()
+    return f"52:54:00:{h[0:2]}:{h[2:4]}:{h[4:6]}"
+
+
+def vm_nics(topo, node) -> list[dict]:
+    """虚拟机的所有网卡（eth0=管理口，eth1+=业务口），供 QEMU 和 dnsmasq 用。
+
+    返回 [{br, mac, ip, gw, prefix}]，按网卡顺序：eth0 管理口，eth1+ 业务口。
+    """
+    nics: list[dict] = []
+    # eth0 = 管理口（独享 /30，出外网）
+    net, mgmt_ip = ensure_node_mgmt(topo, node)
+    idx = node_index(topo, node.id)
+    nics.append({
+        "br": _bridge_linux_name(net),
+        "mac": vm_mac(node.id, 0),
+        "ip": mgmt_ip,
+        "gw": node_mgmt_gw(topo.id, idx),
+        "prefix": 30,
+        "subnet": node_mgmt_subnet(topo.id, idx),
+    })
+    # eth1+ = 业务口（每根 up 连线一块网卡）
+    n = 1
+    for link in links_of_node(topo, node.id):
+        if getattr(link, "state", "up") == "down":
+            continue
+        ensure_link_network(topo, link)
+        plan = plan_for(topo, link)
+        nics.append({
+            "br": _bridge_linux_name(plan.net_name),
+            "mac": vm_mac(node.id, n),
+            "ip": endpoint_ip(topo, link, node.id),
+            "gw": subnet_gw(plan.subnet),
+            "prefix": int(plan.subnet.split("/")[1]),
+            "subnet": plan.subnet,
+        })
+        n += 1
+    return nics
+
+
+DHCP_DIR = Path(__file__).resolve().parent.parent / "data" / "dhcp"
+
+
+def _netmask(prefix: int) -> str:
+    """CIDR 前缀 → 点分十进制掩码。"""
+    mask = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF
+    return ".".join(str((mask >> (8 * i)) & 0xFF) for i in range(3, -1, -1))
+
+
+def ensure_vm_dhcp(topo, node, nics: list[dict], routes: list[tuple[str, str]] | None = None) -> None:
+    """为虚拟机每块网卡启动一个 dnsmasq，提供 DHCP（MAC 静态绑定到正确 IP）。
+
+    docker bridge 没有内置 DHCP，Windows 虚拟机开机拿不到 IP，所以每块网卡
+    的 bridge 上跑一个 dnsmasq，--dhcp-host 把虚拟机网卡 MAC 绑到它该有的 IP，
+    Windows 开机自动获取，无需手动配静态 IP。幂等：已在跑就跳过。
+
+    routes：跨线路由 [(cidr, gw)]（去画布上其它连线的网段走路由器），配到业务口，
+    用 classless static route（RFC 3442，Windows 支持）自动下发，否则虚拟机
+    只能 ping 通同一根线的对端，ping 不通别的网段。
+    """
+    routes = routes or []
+    for idx, nic in enumerate(nics):
+        pidfile = _dhcp_pidfile(topo.id, node.id, idx)
+        if pidfile.exists():
+            try:
+                os.kill(int(pidfile.read_text().strip()), 0)
+                continue       # 还在跑，跳过
+            except (ValueError, OSError, ProcessLookupError):
+                pidfile.unlink(missing_ok=True)
+        netmask = _netmask(int(nic["prefix"]))
+        args = [
+            "dnsmasq", "--no-daemon", "--keep-in-foreground",
+            "--port=0",   # 只做 DHCP，不抢 53 端口（宿主机已有 DNS）
+            f"--interface={nic['br']}", "--bind-interfaces",
+            f"--dhcp-range={nic['ip']},{nic['ip']},{netmask},1h",
+            f"--dhcp-host={nic['mac']},{nic['ip']}",
+            "--dhcp-option=6,223.5.5.5",
+            "--dhcp-leasefile=" + str(pidfile.with_suffix(".leases")),
+            "--log-facility=" + str(pidfile.with_suffix(".log")),
+        ]
+        if idx == 0:
+            # 管理口：配默认网关（出外网）
+            args.append(f"--dhcp-option=3,{nic['gw']}")
+        else:
+            # 业务口：不配默认网关（否则两块网卡两个默认路由，Windows 可能选错，
+            # 导致跨线 ping 走管理口回不去）。只配 classless static route（RFC 3442），
+            # 让 Windows 把「去其它连线网段」的流量走路由器
+            for cidr, gw in routes:
+                args.append(f"--dhcp-option=121,{cidr},{gw}")
+        with open(pidfile.with_suffix(".log"), "ab") as logf:
+            p = subprocess.Popen(args, stdout=logf, stderr=logf)
+        pidfile.write_text(str(p.pid))
+
+
+def _dhcp_pidfile(topo_id: str, node_id: str, idx: int) -> Path:
+    d = DHCP_DIR / topo_id
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{node_id}-{idx}.pid"
+
+
+def remove_vm_dhcp(topo, node) -> None:
+    """删节点时停掉它的所有 dnsmasq 进程并清理 pid 文件。"""
+    d = DHCP_DIR / topo.id
+    if not d.exists():
+        return
+    for pidfile in d.glob(f"{node.id}-*.pid"):
+        try:
+            os.kill(int(pidfile.read_text().strip()), 15)
+        except (ValueError, OSError, ProcessLookupError):
+            pass
+        for ext in (".pid", ".leases", ".log"):
+            pidfile.with_suffix(ext).unlink(missing_ok=True)
+
+
+# ---------------- 一键断网/联网（全局外网开关） ----------------
+# 断网 = 阻断管理口（10.88.x.x）出外网，保留业务口（10.66.x.x）画布内互通。
+# 管理口是每个节点的独享外网出口（.1 网关 NAT），业务口是连线的二层域；
+# 所以在宿主机 FORWARD 链 DROP 管理口→外网的流量，就能断外网而不影响画布互通。
+# 规则放在工具容器（--net=host + NET_ADMIN）里跑，等于操作宿主机 iptables，无需 sudo。
+
+OFFLINE_CHAIN = "SHAPAN-OFFLINE"
+
+
+def set_offline(enabled: bool) -> dict:
+    """一键断网/联网。返回 {enabled, ok, out}。"""
+    from . import linktools
+    if enabled:
+        script = (
+            f"iptables -N {OFFLINE_CHAIN} 2>/dev/null || iptables -F {OFFLINE_CHAIN}; "
+            # 画布内互通放行：业务口↔业务口（10.66）、管理口↔业务口、管理口↔管理口
+            f"iptables -A {OFFLINE_CHAIN} -s 10.66.0.0/16 -d 10.66.0.0/16 -j RETURN; "
+            f"iptables -A {OFFLINE_CHAIN} -s 10.88.0.0/16 -d 10.66.0.0/16 -j RETURN; "
+            f"iptables -A {OFFLINE_CHAIN} -s 10.66.0.0/16 -d 10.88.0.0/16 -j RETURN; "
+            f"iptables -A {OFFLINE_CHAIN} -s 10.88.0.0/16 -d 10.88.0.0/16 -j RETURN; "
+            # 出外网 DROP：管理口（10.88）和业务口（10.66）都不能出去。
+            # 业务口也要断：Windows 默认路由可能指到业务口网关，ping 会从 10.66 出去
+            f"iptables -A {OFFLINE_CHAIN} -s 10.88.0.0/16 -j DROP; "
+            f"iptables -A {OFFLINE_CHAIN} -s 10.66.0.0/16 -j DROP; "
+            # 外网新连接回来也 DROP（双向）
+            f"iptables -A {OFFLINE_CHAIN} -d 10.88.0.0/16 -m conntrack --ctstate NEW -j DROP; "
+            f"iptables -A {OFFLINE_CHAIN} -d 10.66.0.0/16 -m conntrack --ctstate NEW -j DROP; "
+            f"iptables -C FORWARD -j {OFFLINE_CHAIN} 2>/dev/null || iptables -I FORWARD 1 -j {OFFLINE_CHAIN}; "
+            f"true"
+        )
+    else:
+        script = (
+            f"iptables -D FORWARD -j {OFFLINE_CHAIN} 2>/dev/null; "
+            f"iptables -F {OFFLINE_CHAIN} 2>/dev/null; "
+            f"iptables -X {OFFLINE_CHAIN} 2>/dev/null; "
+            f"true"
+        )
+    try:
+        p = linktools._tb(["sh", "-c", script], timeout=30, check=False)
+        ok = p.returncode == 0
+        out = (p.stderr or p.stdout or "").strip()[-200:]
+    except Exception as e:      # noqa: BLE001
+        ok = False
+        out = str(e)[:200]
+    return {"enabled": enabled, "ok": ok, "out": out}
 
 
 def __getattr__(name):   # 兼容旧 import（json 等），避免误用报错

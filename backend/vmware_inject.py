@@ -165,13 +165,14 @@ def detect_bootloader(raw_path: Path) -> str:
     return "ntldr"
 
 
-def parse_vmx(vmx_path: Path) -> tuple[list[Path], str, str]:
-    """解析 vmx，返回 (磁盘 vmdk 路径列表[系统盘在前], 控制器类型, firmware)。
+def parse_vmx(vmx_path: Path) -> tuple[list[Path], str, str, str]:
+    """解析 vmx，返回 (磁盘 vmdk 路径列表[系统盘在前], 控制器类型, firmware, guest_os)。
 
     一个虚拟机可能有多块磁盘（系统盘 + 数据盘，如 C: 和 E:），要全部挂载，
     否则 Windows 里会丢盘（用户桌面上指向 E 盘的路径就不可用了）。
     控制器类型归一化为 lsilogic / lsisas1068 / buslogic / ide / nvme / sata。
     firmware 返回 'efi' 或 'bios'（决定 QEMU 用 OVMF 还是 MBR+grub 启动）。
+    guest_os 返回 'windows' / 'linux' / 'other'（决定是否走 IDE 注入那套 Windows 专用流程）。
     中文 Windows 的 vmx 常是 GBK，先按 UTF-8 解，失败再 GBK。
     """
     raw_bytes = Path(vmx_path).read_bytes()
@@ -184,6 +185,7 @@ def parse_vmx(vmx_path: Path) -> tuple[list[Path], str, str]:
     disk_ctrl = "ide"          # 系统盘所在的控制器前缀（从 filename 条目推断）
     controller = "ide"         # virtualDev 条目里的控制器类型（scsi 用来细分 lsi/sas）
     firmware = "bios"
+    guest_os = "other"
     for line in text.splitlines():
         if "=" not in line:
             continue
@@ -192,6 +194,16 @@ def parse_vmx(vmx_path: Path) -> tuple[list[Path], str, str]:
         v = v.strip().strip('"')
         if k == "firmware":
             firmware = v.lower()
+        if k == "guestos":
+            g = v.lower()
+            if "win" in g:
+                guest_os = "windows"
+            elif any(x in g for x in ("linux", "ubuntu", "centos", "kylin", "rhel",
+                                      "debian", "fedora", "suse", "oracle", "redhat",
+                                      "freebsd", "netbsd", "openbsd", "solaris", "unix")):
+                guest_os = "linux"
+            else:
+                guest_os = "other"
         if k.endswith(".virtualdev"):
             # 只认磁盘控制器条目（scsi0.virtualDev / sata0.virtualDev / nvme0... ），
             # ethernet0/pciBridge 的 virtualDev 是网卡/桥，不能覆盖控制器
@@ -199,6 +211,10 @@ def parse_vmx(vmx_path: Path) -> tuple[list[Path], str, str]:
                 controller = v.lower()
         m = re.match(r"^(scsi|sata|nvme|ide)\d+:\d+\.filename$", k)
         if m and v and v != "-1":
+            # 光驱/占位符不是磁盘：ISO、Windows 绝对路径、VMware 的"auto detect"（光驱自动检测）
+            if (v.lower().endswith(".iso") or re.match(r"^[a-zA-Z]:[\\/]", v)
+                    or v.strip().lower() == "auto detect"):
+                continue
             p = Path(vmx_path).parent / v
             if p not in disks:
                 disks.append(p)
@@ -208,19 +224,21 @@ def parse_vmx(vmx_path: Path) -> tuple[list[Path], str, str]:
     if not disks:
         raise InjectError(f"vmx 里没找到磁盘文件：{vmx_path}")
 
-    # 控制器类型：以系统盘实际挂的控制器（disk_ctrl）为准；
-    # scsi 再按 virtualDev 细分 lsilogic/lsisas1068/buslogic
+    # 全盘加密的磁盘 QEMU 读不了（partial 加密一般能读，不拦）
+    if any(l.strip().lower().startswith("encryption.") and "full" in l.lower() for l in text.splitlines()):
+        raise InjectError("这个虚拟机磁盘是 VMware 全盘加密的，QEMU 读不了；请先在 VMware 里取消加密再导入")
+
+    # 控制器类型：以系统盘实际挂的控制器（disk_ctrl）为准，归一化成 QEMU 的控制器名。
+    # VMware → QEMU：lsilogic→lsi、lsisas1068→megasas、buslogic→lsi（QEMU 无 buslogic，用 lsi 近似）
     ctrl = disk_ctrl
     if disk_ctrl == "scsi":
         if "lsisas" in controller:
-            ctrl = "lsisas1068"
-        elif "lsilogic" in controller:
-            ctrl = "lsilogic"
+            ctrl = "megasas"
         elif "buslogic" in controller:
-            ctrl = "buslogic"
+            ctrl = "lsi"
         else:
-            ctrl = "lsilogic"
-    return disks, ctrl, firmware
+            ctrl = "lsi"   # lsilogic 默认
+    return disks, ctrl, firmware, guest_os
 
 
 def _system_hive_runs(raw_path: Path):

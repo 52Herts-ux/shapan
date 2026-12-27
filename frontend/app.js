@@ -900,20 +900,36 @@
 
     annotations.forEach((a) => renderAnno(a));
     updateTopbarActions();
-    renderIsolationButton();
+    renderOfflineButton();
     renderMinimap();
     setStatus(dirty ? '有未保存的更改' : (topo ? '已加载：' + topo.name : '未加载拓扑'), dirty);
   }
 
-  function renderIsolationButton() {
-    // v2 真二层引擎：每根连线是独立二层域，没连线的设备天生不通，
-    // 隔离开关已退役。按钮隐藏，隔离语义由真实连线决定。
-    const btn = $('btn-isolation');
-    if (btn) btn.style.display = 'none';
+  function renderOfflineButton() {
+    // 一键断网/联网：查询全局外网开关状态，更新按钮文案
+    const btn = $('btn-offline');
+    if (!btn) return;
+    api('/api/offline').then((d) => updateOfflineBtn(d.enabled)).catch(() => updateOfflineBtn(false));
   }
 
-  $('btn-isolation')?.addEventListener('click', async () => {
-    showToast('v2 引擎下不需要隔离开关：连了线就是通的，没连线就是不通的');
+  function updateOfflineBtn(offline) {
+    const btn = $('btn-offline');
+    if (!btn) return;
+    btn.textContent = offline ? '📴 断网' : '🌐 联网';
+    btn.title = offline ? '当前断网中，点击恢复外网访问'
+      : '一键断网：所有节点不能访问外网，只能在画布内互相通信';
+  }
+
+  $('btn-offline')?.addEventListener('click', async () => {
+    const btn = $('btn-offline');
+    const offline = (btn.textContent || '').includes('断网');
+    try {
+      const d = await api('/api/offline', { method: 'POST', body: JSON.stringify({ enabled: !offline }) });
+      updateOfflineBtn(d.enabled);
+      showToast(d.enabled ? '已断网：节点不能访问外网，只能在画布内互通' : '已联网：节点恢复外网访问');
+    } catch (e) {
+      showToast('切换失败：' + e.message, 5000);
+    }
   });
 
   function updateTopbarActions() {
@@ -1117,7 +1133,8 @@
     const ctxDev = devices.find((d) => d.type === node.type) || {};
     const consoleBtn = menu.querySelector('[data-act="console"]');
     if (consoleBtn) {
-      consoleBtn.style.display = ctxDev.runtime === 'vm' ? 'none' : '';  // 虚拟机没有 docker 控制台
+      // 虚拟机也能开控制终端（走 SSH）：没配账号时按钮仍在，点开才提示去属性栏填
+      consoleBtn.style.display = '';
       consoleBtn.disabled = !running;
     }
     const engBtn = menu.querySelector('[data-act="engine"]');
@@ -1776,6 +1793,13 @@
     if (!node) return;
     const rt = node.runtime || {};
     if (rt.status !== 'running') { showToast('节点没在运行，先右键启动'); return; }
+    // 虚拟机没有容器，控制终端走 SSH：先在右侧属性栏填 SSH 用户名/密码
+    // （Windows 虚拟机需要先在系统里启用 OpenSSH Server）
+    const devDef = devices.find((d) => d.type === node.type) || {};
+    if (devDef.runtime === 'vm' && !((node.config || {}).ssh_user)) {
+      showToast('虚拟机控制终端走 SSH：先在右侧属性栏填 SSH 用户名/密码（Windows 需先在系统里启用 OpenSSH Server）', 6000);
+      return;
+    }
     let tab = findTab(id);
     if (tab) {
       const win = winOfTab(tab);
@@ -2023,6 +2047,7 @@
     el.querySelector('.fc-logs').addEventListener('click', async () => {
       if (!win.active || !topo) return;
       const tab = win.active;
+      if (!tab.container) { showToast('虚拟机没有容器日志（看桌面或控制终端）'); return; }
       try {
         const res = await api('/api/topologies/' + topo.id + '/nodes/' + tab.nodeId + '/logs?tail=80');
         tab.output += '\n--- 容器日志 ---\n' + (res.logs || '(空)') + '\n';
@@ -4624,6 +4649,13 @@
               // 左栏虚拟机：从 vmPanel 真移除（只隐藏的话设置页还显示「已在左栏」，
               // 重新加回来又被 hiddenDevices 挡住，永远看不到）
               const vid = it.id.slice(3);
+              // 叉掉卡片 = 彻底移除：画布上还挂着这个 .vmx 的节点也一并删掉，
+              // 否则用户以为删了，下次拖别的设备重新加载，老节点又冒出来
+              if (it.vmx && topo) {
+                (topo.nodes || []).slice()
+                  .filter((n) => ((n.runtime || {}).vmx_source || '') === it.vmx)
+                  .forEach((n) => { removeNode(n.id); });
+              }
               settings.vmPanel = (settings.vmPanel || []).filter((x) => x.id !== vid);
               settings.hiddenDevices = (settings.hiddenDevices || []).filter((x) => x !== it.id);
               saveSettings();
@@ -4659,6 +4691,9 @@
   }
   async function importVmToCanvasNow(entry, x, y) {
     if (!topo) { showToast('拓扑还在加载，请稍等'); return; }
+    // 画布上有没保存的本地节点（刚拖的容器）时先落盘：
+    // 导入完成后会重新加载拓扑覆盖本地，未保存的节点会被直接清掉
+    if (dirty) await saveTopology();
     const v = entry.vmMeta || {};
     showToast('正在挂入「' + entry.label + '」…', 4000);
     try {
@@ -4745,12 +4780,9 @@
   $('canvas-wrap').addEventListener('drop', (e) => {
     e.preventDefault();
     $('canvas-wrap').classList.remove('drag-over');
-    const id = e.dataTransfer.getData('text/shapan-device') || e.dataTransfer.getData('text/plain');
-    const entry = findPanelItem(id);
-    pendingPaletteDrag = null;      // 原生 drop 已消费，dragend 兜底不再触发
-    if (!entry) return;
-    const p = svgPoint(e);
-    addNodeAt(entry, p.x - NODE_W / 2, p.y - NODE_H / 2);
+    // 不在这里加节点：drop 事件的 clientX/Y 在部分浏览器（尤其 Wayland 下的 Firefox）
+    // 会返回不准的坐标，导致节点位置和松手位置对不上。统一交给 dragend 兜底，
+    // 用最终松手坐标（dragend 的 clientX/Y 更可靠）来 addNodeAt。
   });
 
   // ---------- 拓扑列表 / 加载 / 保存 ----------

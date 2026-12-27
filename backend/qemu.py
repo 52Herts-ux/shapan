@@ -24,6 +24,8 @@ GRUB_DIR = Path(__file__).resolve().parent / "grub"
 # UEFI 固件（GPT 分区的 Windows 10/11、Server 2016+ 用 OVMF 启动）
 OVMF_CODE = "/usr/share/OVMF/x64/OVMF_CODE.4m.fd"
 OVMF_VARS = "/usr/share/OVMF/x64/OVMF_VARS.4m.fd"
+# qemu-bridge-helper（setuid root）：把虚拟机网卡接进 docker bridge（沙盘二层）
+QEMU_BRIDGE_HELPER = "/usr/lib/qemu/qemu-bridge-helper"
 
 
 class QemuError(RuntimeError):
@@ -119,7 +121,11 @@ def start(topology_id: str, node_id: str, cfg: dict) -> dict:
         vmx_path = Path(vmx_src).expanduser()
         if not vmx_path.exists():
             raise QemuError(f"vmx 不存在：{vmx_path}")
-        vmdks, _ctrl, firmware = vmware_inject.parse_vmx(vmx_path)
+        try:
+            vmdks, _ctrl, firmware, guest_os = vmware_inject.parse_vmx(vmx_path)
+        except vmware_inject.InjectError as e:
+            # 解析/加密检测失败：转成 QemuError，让 api.py 正常回 400（否则变 500）
+            raise QemuError(str(e)) from e
         vmdk = vmdks[0] if vmdks else None
         extra_vmdks = vmdks[1:]           # 附加数据盘（E 盘等），也要挂上
         if not vmdk or not vmdk.exists():
@@ -155,12 +161,16 @@ def start(topology_id: str, node_id: str, cfg: dict) -> dict:
                 if p.returncode != 0:
                     raise QemuError("创建 overlay 失败：" + (p.stderr or p.stdout).strip()[:200])
             disk_fmt = "qcow2"
-            controller_from_vmx = _ctrl if _ctrl in ("sata", "nvme", "lsi", "megasas") else "sata"
+            controller_from_vmx = _ctrl if _ctrl in ("sata", "nvme", "lsi", "megasas", "ide") else "sata"
             boot_grub = False
-        else:
+        elif guest_os == "windows":
+            # 老 Windows（MBR + BIOS，Win7/Win2003 等）：convert → 注入 IDE 驱动 → grub 链加载
             if not disk.exists():
                 # 首次启动：convert vmdk → raw 注入 → 转 overlay（只留 system hive 差异）
-                bootloader = vmware_inject.prepare_overlay(vmdk, disk)
+                try:
+                    bootloader = vmware_inject.prepare_overlay(vmdk, disk)
+                except vmware_inject.InjectError as e:
+                    raise QemuError(str(e)) from e
                 boot_file.write_text(bootloader)
             # 引导器类型：首次启动时缓存到 .boot 文件（overlay 的 backing 根目录 pytsk3 读不到）
             if boot_file.exists() and boot_file.read_text().strip() == "bootmgr":
@@ -168,6 +178,22 @@ def start(topology_id: str, node_id: str, cfg: dict) -> dict:
             disk_fmt = "qcow2"
             controller_from_vmx = "ide"   # 注入后统一走 IDE 控制器
             boot_grub = True               # grub 链加载 NTLDR/BOOTMGR（绕开磁盘几何问题）
+        else:
+            # Linux/其他（麒麟、Ubuntu 等，MBR + BIOS）：不走 IDE 注入那套 Windows 流程，
+            # 直接 overlay（backing 指回 vmdk）+ 匹配原控制器（scsi/sata）+ 直接启动，
+            # Linux 自己的 GRUB 引导
+            if not disk.exists():
+                p = subprocess.run(
+                    [QEMU_IMG, "create", "-f", "qcow2", "-F", "vmdk",
+                     "-b", str(vmdk), str(disk)],
+                    capture_output=True, text=True, timeout=120,
+                )
+                if p.returncode != 0:
+                    raise QemuError("创建 overlay 失败：" + (p.stderr or p.stdout).strip()[:200])
+            disk_fmt = "qcow2"
+            # parse_vmx 已把控制器归一化成 QEMU 控制器名（lsi/megasas/nvme/sata/ide）
+            controller_from_vmx = _ctrl if _ctrl in ("sata", "nvme", "lsi", "megasas", "ide") else "sata"
+            boot_grub = False
     else:
         disk = disk_path(topology_id, node_id)
         _ensure_disk(disk, int(cfg.get("disk_gb") or 20))
@@ -267,9 +293,19 @@ def start(topology_id: str, node_id: str, cfg: dict) -> dict:
     # 显卡：VMware 迁来的 Windows 已离线注入 QXL 驱动（qxl.sys + 注册表），
     # 用 -vga qxl 上高分辨率（否则标准 VGA 只有 800x600 桌面挤成一团）。
     vga_opt = ["-vga", "qxl"] if boot_grub else []
+    # 网络：有网卡清单就接沙盘二层（eth0=管理口，eth1+=业务口，qemu-bridge-helper 接 docker
+    # bridge + 指定 MAC 供 dnsmasq 静态绑定），否则退回 user NAT 兜底。
+    nics = cfg.get("nics") or []
+    net_args = []
+    if nics:
+        for i, nic in enumerate(nics):
+            net_args += ["-netdev", f"bridge,id=n{i},br={nic['br']},helper={QEMU_BRIDGE_HELPER}",
+                         "-device", f"e1000,netdev=n{i},mac={nic['mac']}"]
+    else:
+        net_args += ["-netdev", f"user,id=n1,hostfwd=tcp:127.0.0.1:{port + 200}-:22",
+                     "-device", "e1000,netdev=n1"]
     args += [
-        "-netdev", f"user,id=n1,hostfwd=tcp:127.0.0.1:{port + 200}-:22",
-        "-device", "e1000,netdev=n1",
+        *net_args,
         *vga_opt,
         "-device", usb_ctrl,
         "-device", "usb-tablet",

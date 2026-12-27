@@ -132,6 +132,10 @@ def update_topology(topology_id: str, body: TopologyUpdate) -> Topology:
             _apply_v2_link_changes(saved, prev)
             _apply_simple_routes(saved)
             _store().save(saved)      # 新接口记录 / 新 IP / 自动路由落盘
+            # 连线有变的 QEMU 虚拟机：网卡是启动时建的 → 重启它按新连线重建（在保存之后做，
+            # 否则 start_node 读到旧连线 / 被后面的 save 覆盖掉运行时）
+            for _nid in _vm_nodes_with_changed_links(saved, prev):
+                _refresh_vm_after_link_change(saved.id, _nid)
         except Exception:                     # noqa: BLE001 - 网络动作失败不该拖挂保存
             pass
     return saved
@@ -190,6 +194,8 @@ def delete_node(topology_id: str, node_id: str) -> dict:
     # 顺手清掉它的管理口网络，否则 orphan 网段占用，后续节点建管理口会 subnet 冲突（报"网卡错误"）
     from . import linknet
     linknet.remove_node_mgmt(topo, node)
+    # QEMU 虚拟机的 dnsmasq DHCP 进程也顺手停掉（删节点清理干净）
+    linknet.remove_vm_dhcp(topo, node)
     topo.nodes = [n for n in topo.nodes if n.id != node.id]
     # 级联删除与该节点相连的连线
     removed_links = [l.id for l in topo.links if l.source == node.id or l.target == node.id]
@@ -235,6 +241,12 @@ def add_link(topology_id: str, body: LinkBase) -> Link:
         pass
     _apply_v2_link_changes(topo, {})   # v2：新线两端真插线
     _apply_simple_routes(topo)
+    _store().save(topo)                # 两端接口记录/路由变了，落盘（画布要读）
+    # QEMU 虚拟机：新线要给它加网卡（启动时按连线建的）→ 重启它
+    for nid in (link.source, link.target):
+        n = _find_node(topo, nid)
+        if _is_qemu_vm(n):
+            _refresh_vm_after_link_change(topo.id, nid)
     return link
 
 
@@ -252,6 +264,12 @@ def delete_link(topology_id: str, link_id: str) -> dict:
         from . import linknet
         linknet.remove_link_network(topo, old)   # v2：两端真拔线
         _apply_simple_routes(topo)
+        _store().save(topo)      # 接口记录被清掉了，落一次盘
+        # QEMU 虚拟机的网卡是启动时按连线建的 → 连线变了要重启它重建网卡
+        for nid in (old.source, old.target):
+            n = next((x for x in topo.nodes if x.id == nid), None)
+            if n is not None and _is_qemu_vm(n):
+                _refresh_vm_after_link_change(topo.id, nid)
     return {"deleted": link_id}
 
 
@@ -282,6 +300,9 @@ def set_link_state(topology_id: str, link_id: str, body: LinkStateReq) -> dict:
     want_down = body.state == "down"
     if want_down == (link.state == "down"):
         return {"link": link.id, "state": link.state, "changed": False, "rules": []}
+    # 先把状态改掉再动网：sync_node_links 会跳过 state=down 的线，等到最后再改的话
+    # 「恢复」时刷出来的接口清单永远是空的（现场 bug：kali 的 eth1 一直不显示）
+    link.state = "down" if want_down else "up"
     from . import linknet
     rules: list[dict] = []
     try:
@@ -322,6 +343,10 @@ def set_link_state(topology_id: str, link_id: str, body: LinkStateReq) -> dict:
     link.state = "down" if want_down else "up"
     _store().save(topo)
     _apply_simple_routes(topo)      # 断线/恢复后普通模式路由重算
+    # QEMU 虚拟机：连线状态变了 → 重启它重建网卡（down 时 vm_nics 会跳过这条线）
+    for side in (a, b):
+        if _is_qemu_vm(side):
+            _refresh_vm_after_link_change(topo.id, side.id)
     return {"link": link.id, "state": link.state, "changed": True, "rules": rules}
 
 
@@ -628,6 +653,55 @@ def _apply_simple_routes(topo: Topology) -> None:
         n.config = cfg
 
 
+def _is_qemu_vm(node) -> bool:
+    """QEMU 虚拟机（vm-import 等，引擎不是 vmware）——网卡是启动时按连线建好的，改不了。"""
+    dev = BY_TYPE.get(node.type) or {}
+    if dev.get("runtime") != "vm":
+        return False
+    return (node.runtime or {}).get("engine") != "vmware"
+
+
+def _refresh_vm_after_link_change(topo_id: str, node_id: str) -> None:
+    """QEMU 虚拟机连线变了：它的网卡是启动时按连线建的，只能重启虚拟机让 vm_nics 重算。
+
+    先停掉旧的 dnsmasq（否则还按旧网卡/旧网段发 DHCP），运行中的虚拟机走
+    stop_node → start_node 重来一遍（start_node 里会按新连线重建网卡 + DHCP）。
+    """
+    from . import linknet
+    topo = _store().get(topo_id)
+    if not topo:
+        return
+    node = next((n for n in topo.nodes if n.id == node_id), None)
+    if node is None:
+        return
+    linknet.remove_vm_dhcp(topo, node)
+    if (node.runtime or {}).get("status") != "running":
+        return
+    try:
+        stop_node(topo_id, node_id)
+        start_node(topo_id, node_id)
+    except Exception:      # noqa: BLE001 - 重启失败不该拖挂保存连线
+        pass
+
+
+def _vm_nodes_with_changed_links(topo: Topology, prev: dict) -> list[str]:
+    """对比旧连线（id -> Link），找出连线有增删、且是 QEMU 虚拟机的节点 id。"""
+    changed: set[str] = set()
+    now = {l.id for l in topo.links}
+    for lid, old in prev.items():
+        if lid not in now:
+            changed.update([old.source, old.target])
+    for l in topo.links:
+        if l.id not in prev:
+            changed.update([l.source, l.target])
+    out: list[str] = []
+    for nid in changed:
+        n = next((x for x in topo.nodes if x.id == nid), None)
+        if n is not None and _is_qemu_vm(n):
+            out.append(nid)
+    return out
+
+
 def _apply_v2_link_changes(topo: Topology, prev: dict) -> None:
     """v2：对比新旧连线，新线插上（connect）、删掉的线拔掉（disconnect）。"""
     from . import linknet
@@ -822,7 +896,10 @@ def _sync_node(topo: Topology, node: Node) -> None:
             node.runtime = {**node.runtime, "engine": "qemu",
                             "status": "running", "vnc_addr": st.get("vnc_addr", ""),
                             "vnc_port": st.get("vnc_port"), "container": "",
-                            "ip": "127.0.0.1", "error": ""}
+                            # ip 保留启动时记的管理口 IP（v2 下不是 127.0.0.1，写死会让
+                            # 画布卡片/右侧栏/控制终端 SSH 全连错地址）
+                            "ip": node.runtime.get("ip") or "127.0.0.1",
+                            "error": ""}
         elif (node.runtime or {}).get("status") == "running":
             node.runtime = {**node.runtime, "status": "stopped", "container": "", "ip": "", "error": ""}
         return
@@ -943,6 +1020,17 @@ def start_node(topology_id: str, node_id: str, pull: bool = True) -> dict:
             _store().save(topo)
             threading.Thread(target=_vm_start_bg, args=(topo.id, node.id), daemon=True).start()
             return {"node_id": node.id, "label": node.label, **node.runtime}
+        # 给 QEMU 虚拟机接沙盘二层网络：管理口 + 业务口各一块网卡（qemu-bridge-helper
+        # 接 docker bridge），再为每块网卡起 dnsmasq DHCP，Windows 开机自动拿同网段 IP。
+        # 接网失败不阻断启动（退回 user NAT 兜底，至少能出外网）。
+        try:
+            from . import linknet
+            _nics = linknet.vm_nics(topo, node)
+            _routes = linknet.simple_host_routes(topo, node.id)   # 跨线路由（去其它网段走路由器）
+            linknet.ensure_vm_dhcp(topo, node, _nics, _routes)
+            cfg = {**cfg, "nics": _nics}
+        except Exception:      # noqa: BLE001 - 接网失败退回 NAT
+            cfg = {**cfg, "nics": []}
         try:
             st = qemu.start(topo.id, node.id, cfg)
         except qemu.QemuError as e:
@@ -952,11 +1040,15 @@ def start_node(topology_id: str, node_id: str, pull: bool = True) -> dict:
             _store().save(topo)
             raise HTTPException(status_code=400, detail=str(e))
         # 注意用展开保留 disk_file/disk_format/controller/snapshot 等导入信息，
-        # 否则下次启动就拿不到外部磁盘，QEMU 会自己造一个空 qcow2
+        # 否则下次启动就拿不到外部磁盘，QEMU 会自己造一个空 qcow2。
+        # ip 填管理口实际 IP、interfaces 填业务口 IP，画布/右侧栏显示真实地址（不再是 127.0.0.1）
+        _vm_ip = _nics[0]["ip"] if _nics else "127.0.0.1"
+        _vm_ifaces = [{"name": f"eth{i + 1}", "ip": n["ip"], "subnet": n.get("subnet", ""),
+                       "gw": n["gw"]} for i, n in enumerate(_nics[1:])]
         node.runtime = {**node.runtime,
                         "status": "running", "vnc_addr": st.get("vnc_addr", ""),
                         "vnc_port": st.get("vnc_port"), "pid": st.get("pid"),
-                        "container": "", "ip": "127.0.0.1", "error": ""}
+                        "container": "", "ip": _vm_ip, "interfaces": _vm_ifaces, "error": ""}
         _store().save(topo)
         return {"node_id": node.id, "label": node.label, **node.runtime}
     # 网络设备（路由器 / 防火墙 / 安全设备）不是普通容器：要双网卡 + 开转发 + 下发 ACL
@@ -1560,14 +1652,26 @@ async def ws_term(websocket: WebSocket, topology_id: str, node_id: str) -> None:
         pass
 
     if is_vm:
-        # 虚拟机没有 docker 容器，只能走 ssh。Windows 需要先启用 OpenSSH Server，
-        # 端口用 QEMU 的 hostfwd（VNC端口+200 -> 22）或者属性里自己填。
-        ssh_port = int(cfg.get("ssh_port") or (rt.get("vnc_port") or rt.get("port") or 0) + 200)
+        # 虚拟机没有 docker 容器，只能走 ssh。Windows 需要先启用 OpenSSH Server。
+        # 目标地址：QEMU 接了沙盘二层（有管理口/业务口 IP）之后没有 hostfwd 端口转发了，
+        # 直接连虚拟机自己的管理口 IP；旧 user-NAT 模式下 IP 还是 127.0.0.1，
+        # 才走 hostfwd 端口（VNC 端口 + 200 → 22）。端口可用 config.ssh_port 覆盖。
         ssh_user = str(cfg.get("ssh_user"))
         ssh_pass = str(cfg.get("ssh_pass") or "")
+        vm_ip = str(rt.get("ip") or "")
+        ssh_host = str(cfg.get("ssh_host") or "")
+        if not ssh_host:
+            ssh_host = vm_ip if (vm_ip and vm_ip != "127.0.0.1") else "127.0.0.1"
+        if cfg.get("ssh_port"):
+            ssh_port = int(cfg.get("ssh_port"))
+        elif ssh_host == "127.0.0.1":
+            ssh_port = int((rt.get("vnc_port") or rt.get("port") or 0) + 200)
+        else:
+            ssh_port = 22
         base = ["ssh", "-tt", "-o", "StrictHostKeyChecking=no",
                 "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=8",
-                "-o", "PubkeyAuthentication=no", "-p", str(ssh_port), f"{ssh_user}@127.0.0.1"]
+                "-o", "PubkeyAuthentication=no", "-p", str(ssh_port),
+                f"{ssh_user}@{ssh_host}"]
         shell_cmd = (["sshpass", "-p", ssh_pass, *base] if ssh_pass else base)
     else:
         if node.type in routing.NETCLI_TYPES:
@@ -1757,6 +1861,32 @@ def get_isolation(topology_id: str) -> dict:
                      "peers": [i.get("ip", "") for i in rt.get("interfaces") or []]})
     return {"enabled": topo.isolation, "subnet": "", "nodes": plan,
             "note": "v2 真二层引擎：白名单由真实连线决定"}
+
+
+# ---- 一键断网/联网（全局外网开关） ----
+# 断网 = 所有节点管理口（10.88.x.x）不能出外网，但业务口（10.66.x.x）画布内互通保留。
+
+class OfflineReq(BaseModel):
+    enabled: bool = True
+
+
+@router.post("/offline")
+def set_offline_api(body: OfflineReq) -> dict:
+    return linknet.set_offline(body.enabled)
+
+
+@router.get("/offline")
+def get_offline_api() -> dict:
+    # 查宿主机 FORWARD 链是否挂了 SHAPAN-OFFLINE 跳转（通过工具容器）
+    from . import linktools
+    try:
+        p = linktools._tb(["sh", "-c",
+                           f"iptables -C FORWARD -j {linknet.OFFLINE_CHAIN} 2>/dev/null && echo on || echo off"],
+                          timeout=20, check=False)
+        enabled = (p.stdout or "").strip() == "on"
+    except Exception:      # noqa: BLE001
+        enabled = False
+    return {"enabled": enabled}
 
 
 # ---- VNC 桌面（按需，右键启动） ----
