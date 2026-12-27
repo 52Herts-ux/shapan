@@ -772,8 +772,17 @@ def _refresh_vm_dhcp_routes(topo: Topology, skip_ids: set[str] | None = None) ->
             n.runtime = {**n.runtime, "vm_routes": routes}
             dirty = True
             _renew_vm_dhcp_client(n)
+        elif _vm_is_windows(n):
+            # 没 ssh 账号的 Windows：用虚拟键盘跑 `ipconfig /renew`（Win+R → cmd /c ...），
+            # 不重启虚拟机（之前直接重启，用户正在 ping 时会突然人机器重启）
+            n.runtime = {**n.runtime, "vm_routes": routes}
+            dirty = True
+            try:
+                qemu.guest_renew_dhcp(topo.id, n.id, windows=True)
+            except qemu.QemuError:
+                pass
         else:
-            # 没 ssh 账号：重启虚拟机，开机重新 DHCP 才能拿到新 option 121
+            # 非 Windows 又没账号：没别的招，只能重启它重新 DHCP
             try:
                 stop_node(topo.id, n.id)
                 start_node(topo.id, n.id)

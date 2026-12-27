@@ -414,6 +414,62 @@ def guest_open_terminal(topology_id: str, node_id: str, windows: bool = True) ->
     return {"ok": True, "kind": "cmd" if windows else "terminal"}
 
 
+_CHAR_KEY = {
+    " ": "spc", ".": "dot", "/": "slash", "-": "minus", "\\": "backslash",
+    ":": "shift-semicolon", "_": "shift-minus", ",": "comma",
+}
+
+
+def _type_str(s, text: str) -> None:
+    """往虚拟机里逐字符敲字符串（QEMU monitor sendkey）。"""
+    for ch in text:
+        if ch.isalpha() and ch.isupper():
+            key = "shift-" + ch.lower()
+        else:
+            key = _CHAR_KEY.get(ch, ch)
+        _mon_send(s, "sendkey " + key)
+
+
+def guest_renew_dhcp(topology_id: str, node_id: str, windows: bool = True,
+                     wait: float = 8.0) -> dict:
+    """用虚拟键盘让虚拟机重新 DHCP —— 不用账号、也不用重启虚拟机。
+
+    Windows：Win+R 调出“运行”框 → 输入 `cmd /c ipconfig /renew` → 回车，
+    黑窗一闪自己关，租约续完路由表就按新的 DHCP option 121 更新。
+    （之前为了刷路由直接重启虚拟机，用户正在 ping 时会莫名其妙看到机器重启。）
+    """
+    import socket
+    import time
+
+    if not windows:
+        return {"ok": False, "reason": "只支持 Windows 客机"}
+    sock = pid_path(topology_id, node_id).with_suffix(".mon")
+    if not sock.exists():
+        raise QemuError("找不到虚拟机 monitor socket：虚拟机可能没在运行")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        s.connect(str(sock))
+    except OSError as e:
+        raise QemuError("连不上虚拟机 monitor：" + str(e)) from e
+    try:
+        try:
+            s.recv(65536)
+        except OSError:
+            pass
+        _mon_send(s, "sendkey meta_l-r")
+        time.sleep(0.9)           # 等“运行”框弹出来
+        _type_str(s, "cmd /c ipconfig /renew")
+        _mon_send(s, "sendkey ret")
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+    time.sleep(wait)
+    return {"ok": True}
+
+
 def status(topology_id: str, node_id: str) -> dict:
     pid_file = pid_path(topology_id, node_id)
     alive = _pid_alive(pid_file)
