@@ -1289,6 +1289,26 @@ def node_desktop(topology_id: str, node_id: str) -> dict:
             "protocol": "vnc", "note": "镜像内置 Xvfb + x11vnc + noVNC"}
 
 
+@router.post("/topologies/{topology_id}/nodes/{node_id}/guest-terminal")
+def node_guest_terminal(topology_id: str, node_id: str) -> dict:
+    """虚拟机的「控制终端」：用虚拟键盘在虚拟机画面里弹出终端窗口（不用账号、不用装 ssh）。
+
+    配合前端的 noVNC「桌面」画面使用：Windows 弹出 cmd、其它系统弹终端。
+    """
+    topo = _get_or_404(topology_id)
+    node = _find_node(topo, node_id)
+    rt = node.runtime or {}
+    if rt.get("status") != "running":
+        raise HTTPException(status_code=400, detail="虚拟机没在运行，先启动")
+    if (rt.get("engine") or "qemu") == "vmware":
+        raise HTTPException(status_code=400,
+                            detail="VMware 引擎没有虚拟键盘通道：用「桌面」看画面，或填 SSH 账号用终端")
+    try:
+        return qemu.guest_open_terminal(topo.id, node.id, windows=_vm_is_windows(node))
+    except qemu.QemuError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 # ---- M5：连线代理中继（到宿主 Burp） ----
 
 class ProxyReq(BaseModel):

@@ -1793,11 +1793,19 @@
     if (!node) return;
     const rt = node.runtime || {};
     if (rt.status !== 'running') { showToast('节点没在运行，先右键启动'); return; }
-    // 虚拟机没有容器，控制终端走 SSH：先在右侧属性栏填 SSH 用户名/密码
-    // （Windows 虚拟机需要先在系统里启用 OpenSSH Server）
+    // 虚拟机没有 docker 容器：
+    //  - 配了 SSH 账号 → 走 SSH 终端（xterm.js）
+    //  - 没配账号 → 走「虚拟键盘」：打开桌面画面 + 在虚拟机里弹出终端窗口
+    //    （Windows 弹 cmd、其它系统弹终端），不用客机里装东西、也不用建账号
     const devDef = devices.find((d) => d.type === node.type) || {};
     if (devDef.runtime === 'vm' && !((node.config || {}).ssh_user)) {
-      showToast('虚拟机控制终端走 SSH：先在右侧属性栏填 SSH 用户名/密码（Windows 需先在系统里启用 OpenSSH Server）', 6000);
+      await openVncWindow(id);
+      try {
+        await api('/api/topologies/' + topo.id + '/nodes/' + id + '/guest-terminal', { method: 'POST' });
+        showToast('已打开桌面画面并在虚拟机里弹出终端窗口 —— 直接在画面上打字（要 xterm 终端可在右侧属性填 SSH 账号）', 7000);
+      } catch (e) {
+        showToast('打开虚拟机终端失败：' + e.message, 5000);
+      }
       return;
     }
     let tab = findTab(id);

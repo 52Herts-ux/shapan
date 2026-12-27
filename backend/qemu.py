@@ -360,6 +360,60 @@ def stop(topology_id: str, node_id: str) -> dict:
     return {"status": "stopped"}
 
 
+def _mon_send(s, cmd: str, pause: float = 0.04) -> None:
+    """往 QEMU monitor 敲一条命令（丢掉回显，免得缓冲区堆满）。"""
+    import time
+    try:
+        s.sendall((cmd + "\n").encode())
+    except OSError:
+        return
+    time.sleep(pause)
+    try:
+        s.recv(65536)
+    except OSError:
+        pass
+
+
+def guest_open_terminal(topology_id: str, node_id: str, windows: bool = True) -> dict:
+    """给运行中的 QEMU 虚拟机弹一个终端窗口 —— 不用在客机里装东西、也不用账号。
+
+    用 QEMU monitor 的 sendkey 模拟键盘：Windows = Win+R → 输入 cmd → 回车；
+    其它系统 = Ctrl+Alt+T（桌面环境通用的开终端快捷键）。配合前端 noVNC「桌面」画面，
+    用户在画面上直接打字就行。和 SSH 账号无关 —— 导入任何一台虚拟机都能用同一套。
+    """
+    import socket
+    import time
+
+    sock = pid_path(topology_id, node_id).with_suffix(".mon")
+    if not sock.exists():
+        raise QemuError("找不到虚拟机 monitor socket：虚拟机可能没在运行")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        s.connect(str(sock))
+    except OSError as e:
+        raise QemuError("连不上虚拟机 monitor：" + str(e)) from e
+    try:
+        try:
+            s.recv(65536)
+        except OSError:
+            pass
+        if windows:
+            _mon_send(s, "sendkey meta_l-r")
+            time.sleep(0.9)           # 等“运行”框弹出来
+            for ch in "cmd":
+                _mon_send(s, "sendkey " + ch)
+            _mon_send(s, "sendkey ret")
+        else:
+            _mon_send(s, "sendkey ctrl-alt-t")
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+    return {"ok": True, "kind": "cmd" if windows else "terminal"}
+
+
 def status(topology_id: str, node_id: str) -> dict:
     pid_file = pid_path(topology_id, node_id)
     alive = _pid_alive(pid_file)
