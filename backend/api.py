@@ -344,9 +344,12 @@ def set_link_state(topology_id: str, link_id: str, body: LinkStateReq) -> dict:
                     try:
                         ifaces = linknet.sync_node_links(topo, side, c)
                         rt["interfaces"] = ifaces
-                        if ifaces:
-                            rt["ip"] = ifaces[0]["ip"]
-                            linknet.add_default_route(c, ifaces[0]["gw"])
+                        # 默认路由必须恢复回管理口网关 —— docker network connect 会把
+                        # 默认路由改成线的网关，之前这里写 ifaces[0]["gw"]（线的网关）就把
+                        # 默认路由留在画布里的线上了：路由器把该丢的包沿默认路由扔给宿主机，
+                        # 宿主机又交给代理 TUN 出海 → 「线删了还能 ping 通」。ip 也保持管理口 IP。
+                        linknet.add_default_route(
+                            c, linknet.node_mgmt_gw(topo.id, linknet.node_index(topo, side.id)))
                         side.runtime = rt
                     except DriverError:
                         pass

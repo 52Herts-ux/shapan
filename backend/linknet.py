@@ -647,6 +647,26 @@ def remove_vm_dhcp(topo, node) -> None:
 OFFLINE_CHAIN = "SHAPAN-OFFLINE"
 
 
+def install_host_guard() -> None:
+    """宿主机兜底规则：目的地是沙盘网段（10.66/10.88）的包，不允许被转发到 docker 网桥以外。
+
+    踩过的坑：路由器把「该丢」的包沿默认路由交给宿主机，而宿主机默认路由是
+    Clash/Mihomo 的 TUN，TUN 又把包放出去（甚至还能收到回包）→ 用户删了线，
+    Windows 里 ping -t 还通。只拦「目的地是沙盘网段、出口不是 docker 网桥（br-*）」的包，
+    沙盘内部互通不受影响（内部转发出口都是 br-xxx）。
+    """
+    from . import linktools
+    script = "; ".join(
+        f"iptables -C FORWARD -d {dst} ! -o br-+ -j DROP 2>/dev/null "
+        f"|| iptables -I FORWARD -d {dst} ! -o br-+ -j DROP"
+        for dst in ("10.66.0.0/16", "10.88.0.0/16")
+    ) + "; true"
+    try:
+        linktools._tb(["sh", "-c", script], timeout=25, check=False)
+    except Exception:      # noqa: BLE001 - 没有工具容器就算了，不影响主流程
+        pass
+
+
 def set_offline(enabled: bool) -> dict:
     """一键断网/联网。返回 {enabled, ok, out}。"""
     from . import linktools

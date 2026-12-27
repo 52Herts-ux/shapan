@@ -26,3 +26,11 @@ app.include_router(api.router, prefix="/api")
 
 # 前端放最后挂载：/ 走 index.html，其余静态文件按路径 serve
 app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
+
+# 宿主机兜底规则：目的地是沙盘网段（10.66/10.88）的包不许被转发到代理 TUN / 物理网卡。
+# （宿主机默认路由被 Clash TUN 接管时，路由器漏出来的包会被 TUN 放出去，看着像「没断」）
+try:
+    from . import linknet
+    linknet.install_host_guard()
+except Exception:      # noqa: BLE001 - 兜底规则装不上不影响启动
+    pass
